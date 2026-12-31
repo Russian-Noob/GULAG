@@ -102,6 +102,52 @@ fn selected(policy: &Value, inv: crate::incy::Inventory) -> Option<Endpoints> {
     current["Allowed"] = serde_json::to_value(inv.selected).ok()?;
     allowed(&current)
 }
+fn retry_profile<T>(mut read: impl FnMut() -> Check<T>) -> Check<T> {
+    for _ in 0..2 {
+        match read() {
+            Err(
+                "SETTINGS_CHANGED" | "IO_UNAVAILABLE" | "INPUT_CHANGED" | "INPUT_SIZE"
+                | "JSON_INVALID" | "DB_BUSY" | "ACCESS_DENIED",
+            ) => std::thread::sleep(Duration::from_millis(25)),
+            result => return result,
+        }
+    }
+    read()
+}
+#[test]
+fn retry_only_transient_profile_errors() {
+    let mut tries = 0;
+    assert_eq!(
+        retry_profile(|| {
+            tries += 1;
+            if tries == 1 {
+                Err("SETTINGS_CHANGED")
+            } else {
+                Ok(7)
+            }
+        }),
+        Ok(7)
+    );
+    assert_eq!(tries, 2);
+    let mut tries = 0;
+    assert_eq!(
+        retry_profile::<()>(|| {
+            tries += 1;
+            Err("NO_SELECTED_ENDPOINT")
+        }),
+        Err("NO_SELECTED_ENDPOINT")
+    );
+    assert_eq!(tries, 1);
+    let mut tries = 0;
+    assert_eq!(
+        retry_profile::<()>(|| {
+            tries += 1;
+            Err("DB_BUSY")
+        }),
+        Err("DB_BUSY")
+    );
+    assert_eq!(tries, 3);
+}
 struct Owner<'a> {
     sid: &'a str,
     proxy: bool,
@@ -165,19 +211,16 @@ fn identity(pid: u32, image: &str, owner: Option<Owner<'_>>) -> bool {
             if ImpersonateLoggedOnUser(token) == 0 {
                 return false;
             }
-            let cfg: Option<Value> =
-                read(&Path::new(&root).join(r"AppData\Roaming\incy\preferences.json"));
-            // Read only while impersonating the pinned INCY user.
-            let live = if policy.get("AutoSid").is_some() {
-                crate::incy::read(
-                    &Path::new(&root).join(r"AppData\Roaming\incy\preferences.json"),
-                    &Path::new(&root).join(r"AppData\Local\incy\incy.db"),
-                )
-                .ok()
-                .filter(|inv| inv.tun != proxy)
-                .and_then(|inv| selected(policy, inv))
+            let prefs = Path::new(&root).join(r"AppData\Roaming\incy\preferences.json");
+            let db = Path::new(&root).join(r"AppData\Local\incy\incy.db");
+            // INCY may rewrite preferences while connected. Never reuse stale peers.
+            let (cfg, live) = if policy.get("AutoSid").is_some() {
+                match retry_profile(|| crate::incy::checked_profile(&prefs, &db)) {
+                    Ok((cfg, inv)) if inv.tun != proxy => (Some(cfg), selected(policy, inv)),
+                    _ => (None, None),
+                }
             } else {
-                Some(peers.clone())
+                (read::<Value>(&prefs), Some(peers.clone()))
             };
             if RevertToSelf() == 0 {
                 std::process::abort()
@@ -283,10 +326,7 @@ pub(crate) fn allowed(v: &Value) -> Option<HashSet<(String, u16)>> {
             || ip.contains(':')
             || !crate::incy::public_literal(ip)
             || ep["Transport"] != "TCP"
-            || !matches!(
-                ep["Network"].as_str()?,
-                "tcp" | "raw" | "ws" | "grpc" | "httpupgrade"
-            )
+            || !crate::incy::tcp_network(ep["Network"].as_str()?)
             || !out.insert((ip.into(), port))
         {
             return None;
@@ -295,6 +335,52 @@ pub(crate) fn allowed(v: &Value) -> Option<HashSet<(String, u16)>> {
     (1..=32).contains(&out.len()).then_some(out)
 }
 type Check<T> = Result<T, &'static str>;
+fn proxy_flows(
+    tcp: &[system::Tcp],
+    pid: u32,
+    links: &system::Links,
+    permitted: &Endpoints,
+) -> Check<u32> {
+    let mut flows = HashSet::new();
+    let mut extra = false;
+    for t in tcp
+        .iter()
+        .filter(|t| !t.listen && t.pid == pid && !t.peer.is_loopback())
+    {
+        let key = (t.peer.to_string(), t.port);
+        if !links.physical.contains(&t.local) {
+            return Err("PROXY_INTERFACE");
+        }
+        if !permitted.contains(&key) {
+            extra = true;
+            continue;
+        }
+        flows.insert(key);
+    }
+    if extra {
+        return Err(if flows.is_empty() {
+            "PROXY_ENDPOINT"
+        } else {
+            "PROXY_MIXED"
+        });
+    }
+    if flows.is_empty() {
+        return Err("PROXY_IDLE");
+    }
+    Ok(flows.len() as u32)
+}
+fn retry_idle<T>(
+    mut probe: impl FnMut() -> Check<T>,
+    mut wait: impl FnMut() -> Check<()>,
+) -> Check<T> {
+    for _ in 0..4 {
+        match probe() {
+            Err("PROXY_IDLE") => wait()?,
+            result => return result,
+        }
+    }
+    probe()
+}
 pub(crate) fn choose(s: &mut Status, policy: &Value, route: &Value) -> Check<Permit> {
     let mode = route["Mode"]
         .as_str()
@@ -367,21 +453,12 @@ pub(crate) fn choose(s: &mut Status, policy: &Value, route: &Value) -> Check<Per
         ) {
             return Err("PROXY_IMAGE");
         }
-        let mut flows = HashSet::new();
-        for t in tcp
-            .iter()
-            .filter(|t| !t.listen && t.pid == pid && !t.peer.is_loopback())
-        {
-            let key = (t.peer.to_string(), t.port);
-            if !links.physical.contains(&t.local) || !permitted.contains(&key) {
-                return Err("PROXY_TRANSPORT");
-            }
-            flows.insert(key);
+        // A profile read can overlap a reconnect. Only use fresh sockets.
+        let current = system::sockets().ok_or("SOCKETS_BUSY")?;
+        if system::proxy_listener(&current) != Some(pid) {
+            return Err("PROXY_LISTENER");
         }
-        if flows.is_empty() {
-            return Err("PROXY_TRANSPORT");
-        }
-        s.verified_vpn_sockets = flows.len() as u32;
+        s.verified_vpn_sockets = proxy_flows(&current, pid, &links, &permitted)?;
         s.proxy_pid = pid;
         return Ok(Permit::Proxy(sid.into()));
     }
@@ -520,7 +597,18 @@ fn step(s: &mut Status, ids: &mut HashMap<u64, String>) -> Check<()> {
     s.locked = data("claude-mode.json").ok() != Some(serde_json::json!("tun-only"));
     s.drill = DRILL.load(SeqCst) > ticks();
     let saved = route()?;
-    let permit = choose(s, &cfg, &saved)?;
+    let permit = retry_idle(
+        || choose(s, &cfg, &saved),
+        || {
+            // Drop WFP exceptions immediately. Never carry a socket result across a gap.
+            LIVE.lock().unwrap().take();
+            std::thread::sleep(Duration::from_millis(125));
+            if EPOCH.load(SeqCst) != epoch || HALT.load(SeqCst) || ASLEEP.load(SeqCst) {
+                return Err("STATE_CHANGED");
+            }
+            Ok(())
+        },
+    )?;
     if s.automatic {
         let stamp = format!("{}|{}", saved, s.proxy_pid);
         let gate: Option<crate::policy::Gate> =
@@ -608,7 +696,8 @@ fn check() -> i32 {
     let mut ids = HashMap::new();
     if let Err(reason) = step(&mut status, &mut ids) {
         LIVE.lock().unwrap().take();
-        if reason != "AUTO_PENDING" || status.verified_vpn_sockets == 0 {
+        if reason != "PROXY_MIXED" && (reason != "AUTO_PENDING" || status.verified_vpn_sockets == 0)
+        {
             PRIOR.lock().unwrap().take();
         }
         status.permit_count = 0;
@@ -756,4 +845,72 @@ fn current_profile_replaces_seed() {
     assert_eq!(live.len(), 1);
     assert!(live.iter().all(|(ip, _)| ip == "1.1.1.1"));
     assert!(selected(&p, Default::default()).is_none());
+}
+
+#[test]
+fn proxy_transport_reasons() {
+    let mut links = system::Links::default();
+    let peer = system::Tcp {
+        pid: 42,
+        listen: false,
+        peer: "1.1.1.1".parse().unwrap(),
+        local: "192.168.0.2".parse().unwrap(),
+        port: 7443,
+    };
+    let permitted = Endpoints::from([("1.1.1.1".to_string(), 7443)]);
+    let other = system::Tcp { port: 443, ..peer };
+    let rows = [peer];
+    assert_eq!(
+        proxy_flows(&rows, 42, &links, &permitted),
+        Err("PROXY_INTERFACE")
+    );
+    links.physical.insert(rows[0].local);
+    assert_eq!(
+        proxy_flows(&rows, 42, &links, &Endpoints::new()),
+        Err("PROXY_ENDPOINT")
+    );
+    assert_eq!(
+        proxy_flows(&rows, 43, &links, &permitted),
+        Err("PROXY_IDLE")
+    );
+    assert_eq!(proxy_flows(&rows, 42, &links, &permitted), Ok(1));
+    let [first] = rows;
+    assert_eq!(
+        proxy_flows(&[other, first], 42, &links, &permitted),
+        Err("PROXY_MIXED")
+    );
+}
+#[test]
+fn proxy_gap_is_bounded() {
+    let mut n = 0;
+    assert_eq!(
+        retry_idle(
+            || {
+                n += 1;
+                if n < 3 { Err("PROXY_IDLE") } else { Ok(1) }
+            },
+            || Ok(())
+        ),
+        Ok(1)
+    );
+    let mut waits = 0;
+    assert_eq!(
+        retry_idle::<()>(
+            || Err("PROXY_IDLE"),
+            || {
+                waits += 1;
+                Ok(())
+            }
+        ),
+        Err("PROXY_IDLE")
+    );
+    assert_eq!(waits, 4);
+    for err in [
+        "PROXY_ENDPOINT",
+        "PROXY_INTERFACE",
+        "PROXY_IMAGE",
+        "PROXY_LISTENER",
+    ] {
+        assert_eq!(retry_idle::<()>(|| Err(err), || panic!()), Err(err));
+    }
 }

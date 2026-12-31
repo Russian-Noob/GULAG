@@ -140,6 +140,66 @@ fn add(list: &mut Vec<Endpoint>, ep: &Endpoint) {
         list.push(ep.clone())
     }
 }
+// INCY's fragmentation helper dials the original server. Never infer a
+// destination from an arbitrary outbound chain or from an observed socket.
+fn direct_dialer(outs: &[Value], dialer: &Value) -> bool {
+    if dialer.is_null() {
+        return true;
+    }
+    let Some(tag) = dialer.as_str().filter(|v| !v.trim().is_empty()) else {
+        return false;
+    };
+    let mut matches = outs.iter().filter(|ob| ob["tag"] == tag);
+    let Some(helper) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() || helper["protocol"] != "freedom" {
+        return false;
+    }
+    let only = |v: &Value, keys: &[&str]| {
+        v.as_object()
+            .is_some_and(|obj| obj.keys().all(|k| keys.contains(&k.as_str())))
+    };
+    let settings = &helper["settings"];
+    let stream = &helper["streamSettings"];
+    only(helper, &["tag", "protocol", "settings", "streamSettings"])
+        && only(settings, &["fragment"])
+        && settings["fragment"].is_object()
+        && (stream.is_null()
+            || (only(stream, &["sockopt"])
+                && (stream["sockopt"].is_null()
+                    || only(
+                        &stream["sockopt"],
+                        &[
+                            "tcpKeepAliveIdle",
+                            "tcpKeepAliveInterval",
+                            "tcpUserTimeout",
+                            "customSockopt",
+                        ],
+                    ))))
+}
+pub(crate) fn tcp_network(network: &str) -> bool {
+    matches!(
+        network,
+        "tcp" | "raw" | "ws" | "grpc" | "httpupgrade" | "xhttp"
+    )
+}
+// Separate download transports may use another server or another dialer.
+// Only admit the single-server form of XHTTP.
+fn single_xhttp(stream: &Value) -> bool {
+    let x = &stream["xhttpSettings"];
+    let extra = &x["extra"];
+    (x.is_null() || x.is_object())
+        && (extra.is_null() || extra.is_object())
+        && x["downloadSettings"].is_null()
+        && extra["downloadSettings"].is_null()
+        && stream["downloadSettings"].is_null()
+        && (x["mode"].is_null()
+            || matches!(
+                x["mode"].as_str(),
+                Some("auto" | "packet-up" | "stream-up" | "stream-one")
+            ))
+}
 impl Inventory {
     fn profile(&mut self, text: &str, hit: bool) -> Result<()> {
         self.profiles += 1;
@@ -165,7 +225,9 @@ impl Inventory {
                 }
             };
             let stream = &ob["streamSettings"];
-            if !ob["proxySettings"].is_null() || !stream["sockopt"]["dialerProxy"].is_null() {
+            if !ob["proxySettings"].is_null()
+                || !direct_dialer(outs, &stream["sockopt"]["dialerProxy"])
+            {
                 self.unsupported += 1;
                 continue;
             }
@@ -188,7 +250,8 @@ impl Inventory {
                     continue;
                 }
                 let network = stream["network"].as_str().unwrap_or("");
-                if !matches!(network, "tcp" | "raw" | "ws" | "grpc" | "httpupgrade")
+                if !tcp_network(network)
+                    || (network == "xhttp" && !single_xhttp(stream))
                     || matches!(port, 53 | 853 | 5353 | 5355)
                     || !public_literal(address)
                 {
@@ -214,6 +277,9 @@ impl Inventory {
     }
 }
 pub fn read(prefs: &Path, db: &Path) -> Result<Inventory> {
+    checked_profile(prefs, db).map(|(_, inv)| inv)
+}
+pub(crate) fn checked_profile(prefs: &Path, db: &Path) -> Result<(Value, Inventory)> {
     let bytes = snapshot::read(prefs, MB, false)?;
     let cfg = object(
         std::str::from_utf8(&bytes)
@@ -249,7 +315,7 @@ pub fn read(prefs: &Path, db: &Path) -> Result<Inventory> {
     if *bytes != *snapshot::read(prefs, MB, false)? {
         return Err("SETTINGS_CHANGED");
     }
-    Ok(inv)
+    Ok((cfg, inv))
 }
 unsafe fn path(p: *const u16, n: i32) -> Result<PathBuf> {
     if p.is_null() || !(1..=32767).contains(&n) {
@@ -323,6 +389,44 @@ mod tests {
         }
     }
     #[test]
+    fn fragment_dials_original_endpoint() {
+        use serde_json::json;
+        let mut cfg = json!({"outbounds":[
+            {"protocol":"vless","settings":{"vnext":[{"address":"1.1.1.1","port":443}]},"streamSettings":{"network":"grpc","sockopt":{"dialerProxy":"FRAGMENT"}}},
+            {"tag":"FRAGMENT","protocol":"freedom","settings":{"fragment":{"length":"10-20"}},"streamSettings":{"sockopt":{"tcpKeepAliveIdle":30}}}
+        ]});
+        let read = |cfg: &Value| {
+            let mut inv = Inventory::default();
+            inv.profile(&cfg.to_string(), true).unwrap();
+            inv.selected
+        };
+        let peers = read(&cfg);
+        assert_eq!(peers.len(), 1);
+        assert_eq!((peers[0].address.as_str(), peers[0].port), ("1.1.1.1", 443));
+        cfg["outbounds"][0]["settings"]["vnext"][0]["port"] = json!(53);
+        assert!(read(&cfg).is_empty());
+    }
+    #[test]
+    fn reject_unsafe_dialers() {
+        use serde_json::json;
+        let tag = json!("fragment");
+        let helper = json!({"tag":"fragment","protocol":"freedom","settings":{"fragment":{}}});
+        assert!(!direct_dialer(&[], &tag));
+        assert!(!direct_dialer(&[helper.clone(), helper.clone()], &tag));
+        for (ptr, value) in [
+            ("/protocol", json!("trojan")),
+            ("/settings", json!({"fragment":{},"redirect":"8.8.8.8:443"})),
+            ("/tag", json!("other")),
+        ] {
+            let mut bad = helper.clone();
+            *bad.pointer_mut(ptr).unwrap() = value;
+            assert!(!direct_dialer(&[bad], &tag));
+        }
+        let mut cycle = helper;
+        cycle["streamSettings"] = json!({"sockopt":{"dialerProxy":"fragment"}});
+        assert!(!direct_dialer(&[cycle], &tag));
+    }
+    #[test]
     fn profiles() {
         let mut inv = Inventory::default();
         for (addr, port) in [
@@ -366,5 +470,28 @@ mod tests {
                 .unwrap()
                 .contains("synthetic-value")
         );
+    }
+}
+
+#[test]
+fn xhttp_single_server_only() {
+    use serde_json::json;
+    let mut cfg = json!({"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"1.1.1.1","port":7443}]},"streamSettings":{"network":"xhttp","security":"reality","sockopt":{"dialerProxy":"FRAGMENT"},"xhttpSettings":{"mode":"auto","extra":{"xmux":{}}}}},{"tag":"FRAGMENT","protocol":"freedom","settings":{"fragment":{}}}]});
+    let read = |v: &Value| {
+        let mut inv = Inventory::default();
+        inv.profile(&v.to_string(), true).unwrap();
+        inv.selected
+    };
+    let peers = read(&cfg);
+    assert_eq!(peers.len(), 1);
+    assert_eq!((peers[0].network.as_str(), peers[0].port), ("xhttp", 7443));
+    for invalid in [
+        json!({"extra":{"downloadSettings":{}}}),
+        json!({"downloadSettings":{}}),
+        json!({"mode":"unknown"}),
+        json!({"extra":"unparsed"}),
+    ] {
+        cfg["outbounds"][0]["streamSettings"]["xhttpSettings"] = invalid;
+        assert!(read(&cfg).is_empty());
     }
 }

@@ -316,7 +316,7 @@ fn stopping_after_removal_does_not_relock() {
     status.mode = "Protected".into();
     assert!(!removed_service(pending, Some(&status), 101));
 }
-fn decision() -> (bool, bool) {
+fn decision(mixed: &mut bool) -> (bool, bool) {
     let root = Path::new(PROGRAM);
     let service = system::service_status("GULAG").map(|s| (s.dwCurrentState, s.dwProcessId));
     let state = read_heartbeat(|| read(&root.join("status.json")));
@@ -340,6 +340,15 @@ fn decision() -> (bool, bool) {
     } else {
         read(&path).unwrap_or_default()
     };
+    *mixed = s.route == "proxy"
+        && s.route_issue.as_deref() == Some("PROXY_MIXED")
+        && s.permit_count == 0
+        && !s.locked
+        && !s.drill
+        && !s.update_pending
+        && !ASLEEP.load(SeqCst)
+        && s.time <= now
+        && now - s.time < 30_000_000;
     if !network(&s, &route) {
         CUTOFF.store(ticks(), SeqCst);
         return (false, false);
@@ -357,20 +366,68 @@ unsafe extern "system" fn wake(
     CUTOFF.store(ticks(), SeqCst)
 }
 static PRIOR: Mutex<Option<(bool, bool, u64)>> = Mutex::new(None);
+// This timer only defers process termination. The package is disabled
+// immediately and WFP has already removed all dynamic permits.
+#[derive(Default)]
+struct Pause {
+    armed: bool,
+    since: Option<u64>,
+}
+impl Pause {
+    fn update(&mut self, open: bool, mixed: bool, now: u64) -> bool {
+        if !mixed {
+            self.armed = open;
+            self.since = None;
+            return false;
+        }
+        if !self.armed {
+            return false;
+        }
+        let start = *self.since.get_or_insert(now);
+        self.armed = now >= start && now - start < 80_000_000;
+        self.armed
+    }
+}
+#[test]
+fn pause_only_after_confirmed_route() {
+    let mut p = Pause::default();
+    assert!(!p.update(false, true, 1));
+    assert!(!p.update(true, false, 2));
+    assert!(p.update(false, true, 3));
+    assert!(!p.update(false, true, 80_000_003));
+    assert!(!p.update(false, true, 80_000_004));
+    p.update(true, false, 90_000_000);
+    assert!(p.update(false, true, 90_000_001));
+    assert!(!p.update(false, false, 90_000_002));
+    assert!(!p.update(false, true, 90_000_003));
+}
 fn step() {
-    let (open, removed) = decision();
+    static PAUSE: Mutex<Pause> = Mutex::new(Pause {
+        armed: false,
+        since: None,
+    });
+    let mut mixed = false;
+    let (open, removed) = decision(&mut mixed);
     let now = ticks();
+    let mut pause = PAUSE.lock().unwrap();
+    let was_paused = pause.since.is_some() && pause.armed;
+    let paused = pause.update(open && !removed, mixed, now);
     let mut prior = PRIOR.lock().unwrap();
-    if prior.is_some_and(|(v, r, t)| {
-        v == open && r == removed && now >= t && now - t < if open { 30000000 } else { 10000000 }
-    }) {
+    if was_paused == paused
+        && prior.is_some_and(|(v, r, t)| {
+            v == open
+                && r == removed
+                && now >= t
+                && now - t < if open { 30000000 } else { 10000000 }
+        })
+    {
         return;
     }
-    if !open {
+    if !open && !paused {
         close_clients(false);
     }
     let result = apply(open);
-    if !open {
+    if !open && (!paused || result != Some("Blocked")) {
         close_clients(false);
     }
     let state = match result {
