@@ -1,6 +1,6 @@
 [package]
 name = "gulag-rust"
-version = "0.2.1"
+version = "0.3.0"
 license = "MIT"
 edition = "2024"
 
@@ -18,7 +18,7 @@ panic = "abort"
 codegen-units = 1
 
 [features]
-installer = []
+installer = ["windows/Win32_UI_Shell", "windows/Win32_System_Com"]
 
 [[bin]]
 name = "setup"

@@ -51,3 +51,5 @@ pub mod commands;
 pub mod regional;
 #[cfg(feature = "installer")]
 pub mod setup;
+
+mod provision;

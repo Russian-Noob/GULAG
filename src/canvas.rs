@@ -20,7 +20,16 @@ pub struct Canvas {
     pub icon: HICON,
 }
 pub fn logo(size: i32) -> HICON {
-    unsafe { CopyImage(LoadIconW(null_mut(), IDI_SHIELD), IMAGE_ICON, size, size, 0) }
+    unsafe {
+        LoadImageW(
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null()),
+            101_usize as *const u16,
+            IMAGE_ICON,
+            size,
+            size,
+            0,
+        )
+    }
 }
 impl Canvas {
     pub fn z(&self, n: i32) -> i32 {

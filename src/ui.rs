@@ -1159,6 +1159,7 @@ impl Ui {
                 2 if self.live=>if self.local.auto{"Выключить автоподключение INCY при входе?"}else{"Включить автоподключение INCY при входе?"},
                 4 if self.live=>if self.local.locked{"Разрешить доступ только по проверенному маршруту?"}else{"Закрыть сеть и завершить Claude? Сохраните работу перед продолжением."},
                 5 if self.live && !self.local.guard && self.e.pid==0 && self.e.gulag_startup!=Some(true) => "Службы остановлены. Чтобы запустить защиту, сначала включите автозапуск GULAG.",
+                5 if self.live && !self.local.guard && std::path::Path::new(gulag_rust::system::PROGRAM).join("first-run.json").exists() => "Первая настройка. Установите Claude и INCY, подключите TUN с захватом DNS. Нажмите для проверки и включения защиты.",
                 5 if self.live=>if self.local.guard{"Отключить защиту? Claude сможет подключаться напрямую."}else{"Восстановить защиту Claude?"},
                 6 if self.live=>self.e.check(&self.s,&self.g,ticks()).err().unwrap_or("Запустить Claude? Системный DNS может работать вне VPN. Claude доступны язык, регион и часовой пояс. При потере VPN GULAG закроет Claude."),
                 2 => {

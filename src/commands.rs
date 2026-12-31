@@ -164,6 +164,7 @@ fn arm() -> Option<()> {
     {
         return None;
     }
+    crate::provision::configure().ok()?;
     let cfg = guard::sync_removed()?;
     guard::verify_pins(&cfg).ok()?;
     let keys: Vec<String> = read(&state("recovery-keys.json"))?;
