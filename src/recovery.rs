@@ -75,6 +75,16 @@ pub(crate) fn save(file: &Path, v: &impl Serialize) -> Option<()> {
     save_bytes(file, &serde_json::to_vec(v).ok()?)
 }
 pub(crate) fn save_bytes(file: &Path, bytes: &[u8]) -> Option<()> {
+    write_atomic(file, bytes, &mut 0)
+}
+// Only the guard heartbeat has a retry policy. Keep policy, backup and
+// recovery writes fail-fast, including errors unrelated to sharing.
+pub(crate) fn publish_status(file: &Path, v: &impl Serialize) -> Result<(), u32> {
+    let bytes = serde_json::to_vec(v).map_err(|_| 0u32)?;
+    let mut code = 0;
+    write_atomic(file, &bytes, &mut code).ok_or(code)
+}
+fn write_atomic(file: &Path, bytes: &[u8], error: &mut u32) -> Option<()> {
     let tmp = file.with_file_name(format!("{}.tmp", random()?));
     let mut f = OpenOptions::new()
         .create_new(true)
@@ -95,10 +105,11 @@ pub(crate) fn save_bytes(file: &Path, bytes: &[u8]) -> Option<()> {
             }
             let path = wide(file.to_str()?);
             let backup = wide(&format!("{}.previous", file.to_str()?));
+            let source = wide(tmp.to_str()?);
             if unsafe {
                 ReplaceFileW(
                     path.as_ptr(),
-                    wide(tmp.to_str()?).as_ptr(),
+                    source.as_ptr(),
                     backup.as_ptr(),
                     0,
                     null(),
@@ -106,6 +117,7 @@ pub(crate) fn save_bytes(file: &Path, bytes: &[u8]) -> Option<()> {
                 )
             } == 0
             {
+                *error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
                 return None;
             }
         } else if unsafe { MoveFileW(wide(tmp.to_str()?).as_ptr(), wide(file.to_str()?).as_ptr()) }
@@ -417,4 +429,27 @@ mod tests {
         }
         fs::remove_dir(dir).unwrap();
     }
+}
+
+#[test]
+fn status_sharing_violation() {
+    let dir = std::env::temp_dir().join(random().unwrap());
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("status.json");
+    publish_status(&file, &1).unwrap();
+    let reader = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&file)
+        .unwrap();
+    let result = publish_status(&file, &2);
+    drop(reader);
+    assert_eq!(read::<u32>(&file), Some(1));
+    publish_status(&file, &3).unwrap();
+    assert_eq!(read::<u32>(&file), Some(3));
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(
+        result,
+        Err(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION)
+    );
 }

@@ -688,7 +688,47 @@ fn event_log(status: &mut Status, ids: &HashMap<u64, String>) {
     *previous = now;
     status.drops = Some(rows.iter().cloned().collect());
 }
+static STATUS_RETRIES: AtomicU64 = AtomicU64::new(0);
+fn retry_status(code: u32, ready: bool, elapsed: Duration) -> bool {
+    code == ERROR_SHARING_VIOLATION && ready && elapsed < Duration::from_secs(1)
+}
+#[test]
+fn status_retry_is_bounded() {
+    assert!(retry_status(ERROR_SHARING_VIOLATION, true, Duration::ZERO));
+    assert!(!retry_status(
+        ERROR_SHARING_VIOLATION,
+        false,
+        Duration::ZERO
+    ));
+    assert!(!retry_status(
+        ERROR_SHARING_VIOLATION,
+        true,
+        Duration::from_secs(1)
+    ));
+    assert!(!retry_status(ERROR_ACCESS_DENIED, true, Duration::ZERO));
+}
 fn check() -> i32 {
+    let started = std::time::Instant::now();
+    loop {
+        match check_once() {
+            Ok(delay) => return delay,
+            Err((code, ready))
+                if retry_status(code, ready, started.elapsed())
+                    && !HALT.load(SeqCst)
+                    && !ASLEEP.load(SeqCst) =>
+            {
+                STATUS_RETRIES.fetch_add(1, SeqCst);
+                // Re-evaluate the entire route on every attempt. Never republish an old permit.
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            Err(_) => {
+                revoke();
+                return 2;
+            }
+        }
+    }
+}
+fn check_once() -> Result<i32, (u32, bool)> {
     let mut status = Status {
         service_pid: std::process::id(),
         ..Default::default()
@@ -711,15 +751,16 @@ fn check() -> i32 {
     }
     event_log(&mut status, &ids);
     status.time = ticks();
-    if save(&Path::new(PROGRAM).join("status.json"), &status).is_none() {
-        revoke();
-        return 2;
-    }
-    if status.ready() && (status.automatic || status.route == "proxy") {
-        1
-    } else {
-        2
-    }
+    status.status_write_retries = STATUS_RETRIES.load(SeqCst);
+    crate::recovery::publish_status(&Path::new(PROGRAM).join("status.json"), &status)
+        .map_err(|code| (code, status.ready()))?;
+    Ok(
+        if status.ready() && (status.automatic || status.route == "proxy") {
+            1
+        } else {
+            2
+        },
+    )
 }
 extern "C" fn adapter(op: i32, v: i32) -> i32 {
     match op {

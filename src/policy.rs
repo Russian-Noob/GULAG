@@ -19,6 +19,8 @@ pub fn fresh(time: u64, now: u64, seconds: u64) -> bool {
 #[serde(rename_all = "PascalCase")]
 pub struct Status {
     pub service_pid: u32,
+    #[serde(default)]
+    pub status_write_retries: u64,
     pub block_count: u32,
     pub permit_count: u32,
     pub verified_vpn_sockets: u32,
