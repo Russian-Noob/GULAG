@@ -1,0 +1,10 @@
+/target/
+/dist/
+/report/
+*.log
+*.wfw
+*.pcap*
+*.exe
+*.dll
+/State/
+.env*

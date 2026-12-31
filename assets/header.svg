@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="222" viewBox="0 0 1040 222">
+<rect width="1040" height="222" rx="20" fill="#181719"/>
+<g fill="none" stroke="#ffb684" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path d="M111 45l56 21v40q0 42-56 72-56-30-56-72V66Z"/><path d="M86 110l17 17 34-38"/></g>
+<g font-family="Segoe UI,Arial,sans-serif"><text x="208" y="119" font-size="82" font-weight="700" letter-spacing="6" fill="#f8f0e8">GULAG</text>
+<text x="213" y="160" fill="#ffb684" font-size="20">Контроль доступа Claude Desktop к сети</text>
+<g font-family="monospace" font-size="17" fill="#c4bbb4"><text x="787" y="83">WINDOWS  /  x64</text><text x="787" y="118">RUST     /  WFP</text><text x="787" y="153">INCY     /  TUN + TCP</text></g></g></svg>
